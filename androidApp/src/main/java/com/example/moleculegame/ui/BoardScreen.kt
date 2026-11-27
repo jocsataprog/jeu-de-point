@@ -1,5 +1,6 @@
 package com.example.moleculegame.ui
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -31,15 +33,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.moleculegame.AIDifficulty
 import com.example.moleculegame.GameViewModel
 import com.example.moleculegame.Player
+import com.example.moleculegame.R
 
 @Composable
 fun BoardScreen(gameViewModel: GameViewModel = viewModel()) {
     val gameState by gameViewModel.gameState.collectAsState()
+    val isAIThinking by gameViewModel.isAIThinking.collectAsState()
     
     // Paramètres configurables par le joueur
     var selectedLevel by remember { mutableFloatStateOf(gameState.level.toFloat()) }
@@ -52,11 +58,13 @@ fun BoardScreen(gameViewModel: GameViewModel = viewModel()) {
             title = { Text("Configuration de la Partie") },
             text = {
                 Column {
+                    val levelLabel = AIDifficulty.fromLevel(selectedLevel.toInt()).label
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("Difficulté IA: ${selectedLevel.toInt()}", fontWeight = FontWeight.Bold)
+                        Text("IA: $levelLabel", fontWeight = FontWeight.Bold)
                         Text("Grille: ${selectedBoardSize.toInt()}x${selectedBoardSize.toInt()}", fontWeight = FontWeight.Bold)
                     }
                     
@@ -65,8 +73,8 @@ fun BoardScreen(gameViewModel: GameViewModel = viewModel()) {
                         Slider(
                             value = selectedLevel,
                             onValueChange = { selectedLevel = it },
-                            valueRange = 1f..10f,
-                            steps = 8,
+                            valueRange = 1f..3f,
+                            steps = 1,
                             modifier = Modifier.weight(0.8f)
                         )
                     }
@@ -128,17 +136,38 @@ fun BoardScreen(gameViewModel: GameViewModel = viewModel()) {
                 modifier = Modifier.fillMaxSize()
             )
             
-            // Surcouche pour les scores (En haut de l'écran)
+            // Surcouche pour les scores et le logo du jeu (En haut de l'écran)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(8.dp)
                     .align(Alignment.TopCenter),
-                horizontalArrangement = Arrangement.Center
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 ScoreCard("Vous (Bleu)", gameState.scores[Player.PLAYER1] ?: 0, Color.Blue, gameState.currentPlayer == Player.PLAYER1)
-                Spacer(modifier = Modifier.width(16.dp))
-                ScoreCard("IA (Rouge)", gameState.scores[Player.PLAYER2] ?: 0, Color.Red, gameState.currentPlayer == Player.PLAYER2)
+                
+                Card(
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.9f)),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 4.dp),
+                    modifier = Modifier.padding(horizontal = 8.dp)
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_launcher_foreground),
+                        contentDescription = "Logo Jeu de Faritany",
+                        modifier = Modifier
+                            .padding(4.dp)
+                            .size(44.dp)
+                    )
+                }
+
+                ScoreCard(
+                    name = if (isAIThinking) "IA (Réfléchit...)" else "IA (Rouge)",
+                    score = gameState.scores[Player.PLAYER2] ?: 0,
+                    color = Color.Red,
+                    isCurrentTurn = gameState.currentPlayer == Player.PLAYER2
+                )
             }
         }
     }

@@ -5,7 +5,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.UUID
-import kotlin.math.abs
 
 internal fun computeCaptures(
     boardSize: Int,
@@ -193,6 +192,59 @@ internal fun reviveElectrons(boardSize: Int, electrons: List<Electron>, scores: 
     return electrons
 }
 
+internal fun getStraightLinePenalty(positions: Set<Position>, move: Position): Double {
+    val directions = listOf(
+        Pair(1, 0),  // Horizontale
+        Pair(0, 1),  // Verticale
+        Pair(1, 1),  // Diagonale \
+        Pair(1, -1)  // Diagonale /
+    )
+    var totalPenalty = 0.0
+    for ((dx, dy) in directions) {
+        var count1 = 0
+        while (positions.contains(Position(move.x + (count1 + 1) * dx, move.y + (count1 + 1) * dy))) {
+            count1++
+        }
+        var count2 = 0
+        while (positions.contains(Position(move.x - (count2 + 1) * dx, move.y - (count2 + 1) * dy))) {
+            count2++
+        }
+        val lineLength = count1 + 1 + count2
+        if (lineLength >= 3) {
+            totalPenalty += (lineLength - 2) * 800.0 // Pénalité pour alignement en ligne droite de 3+ pions
+        }
+    }
+    return totalPenalty
+}
+
+internal fun recalculateScores(electrons: List<Electron>): Map<Player, Int> {
+    var p1Score = 0
+    var p2Score = 0
+
+    for (e in electrons) {
+        if (e.isCaptured && e.capturerPolygon != null) {
+            val boundaryPosSet = e.capturerPolygon!!.toSet()
+            val boundaryElectrons = electrons.filter { it.position in boundaryPosSet }
+            
+            // Un encerclement ne rapporte de points au captureur que si ses propres lignes/pions de capture ne sont pas eux-mêmes capturés
+            val isBoundaryCaptured = boundaryElectrons.isNotEmpty() && boundaryElectrons.all { it.isCaptured }
+            
+            if (!isBoundaryCaptured) {
+                val capturerOwner = boundaryElectrons.firstOrNull()?.owner
+                    ?: (if (e.owner == Player.PLAYER1) Player.PLAYER2 else Player.PLAYER1)
+                
+                if (capturerOwner == Player.PLAYER1) {
+                    p1Score += 1
+                } else {
+                    p2Score += 1
+                }
+            }
+        }
+    }
+
+    return mapOf(Player.PLAYER1 to p1Score, Player.PLAYER2 to p2Score)
+}
+
 class GameEngine(private val initialLevel: Int = 1, private val initialBoardSize: Int = 50) {
     private val _gameState = MutableStateFlow(generateLevel(initialLevel, initialBoardSize))
     val gameState: StateFlow<GameState> = _gameState.asStateFlow()
@@ -217,10 +269,7 @@ class GameEngine(private val initialLevel: Int = 1, private val initialBoardSize
                 position = position
             )
 
-            var score1 = currentState.scores[Player.PLAYER1] ?: 0
-            var score2 = currentState.scores[Player.PLAYER2] ?: 0
-
-            // 1. Calcul des captures
+            // 1. Calcul des captures directes
             var (captures, newElectrons) = computeCaptures(
                 boardSize = currentState.boardSize,
                 electrons = currentState.electrons + newElectron,
@@ -228,13 +277,8 @@ class GameEngine(private val initialLevel: Int = 1, private val initialBoardSize
                 player = currentPlayer
             )
 
-            val opponent = if (currentPlayer == Player.PLAYER1) Player.PLAYER2 else Player.PLAYER1
-
-            if (captures > 0) {
-                if (currentPlayer == Player.PLAYER1) score1 += captures else score2 += captures
-            } else {
-                // RÈGLE : Si le joueur pose un électron dans un champ DÉJÀ encerclé par l'adversaire,
-                // l'électron est immédiatement capturé et le trait d'encerclement s'affiche tout de suite !
+            if (captures == 0) {
+                // RÈGLE : Si le joueur pose un électron dans un champ DÉJÀ encerclé par l'adversaire
                 val placedElectronInList = newElectrons.find { it.id == newElectron.id } ?: newElectron
                 if (!placedElectronInList.isCaptured) {
                     val (isInOpponentTerritory, oppBoundary) = checkPlacedInOpponentEnclosure(
@@ -250,14 +294,14 @@ class GameEngine(private val initialLevel: Int = 1, private val initialBoardSize
                                 el
                             }
                         }
-                        if (opponent == Player.PLAYER1) score1 += 1 else score2 += 1
                     }
                 }
             }
             
-            // 2. Libération des électrons si leurs ravisseurs ont été capturés
-            val scoresMap = mutableMapOf(Player.PLAYER1 to score1, Player.PLAYER2 to score2)
-            val finalElectrons = reviveElectrons(currentState.boardSize, newElectrons, scoresMap)
+            val finalElectrons = reviveElectrons(currentState.boardSize, newElectrons, mutableMapOf())
+            
+            // Recalcul exact des scores selon la règle des captures et contre-captures
+            val scoresMap = recalculateScores(finalElectrons)
 
             val nextPlayer = if (currentPlayer == Player.PLAYER1) Player.PLAYER2 else Player.PLAYER1
 
@@ -281,421 +325,3 @@ class GameEngine(private val initialLevel: Int = 1, private val initialBoardSize
     }
 }
 
-class AIEngine(private val difficulty: Int, private val weights: AIWeights = AIWeights()) {
-    private val transpositionTable = mutableMapOf<String, Double>()
-    private class TimeoutException : Exception()
-
-    fun calculateBestMove(state: GameState): Position? {
-        val player = state.currentPlayer
-        val opponent = if (player == Player.PLAYER1) Player.PLAYER2 else Player.PLAYER1
-
-        val occupied = state.electrons.map { it.position }.toSet()
-        if (occupied.isEmpty()) {
-            return Position(state.boardSize / 2, state.boardSize / 2)
-        }
-
-        val adjacentPositions = mutableSetOf<Position>()
-        val searchRadius = 1 // Toujours à 1 pour construire des murs solides et continus sans sauter de cases
-        
-        occupied.forEach { p ->
-            for (dx in -searchRadius..searchRadius) {
-                for (dy in -searchRadius..searchRadius) {
-                    if (dx == 0 && dy == 0) continue
-                    val adj = Position(p.x + dx, p.y + dy)
-                    if (adj.x in 0..state.boardSize && adj.y in 0..state.boardSize && !occupied.contains(adj)) {
-                        adjacentPositions.add(adj)
-                    }
-                }
-            }
-        }
-
-        val candidates = adjacentPositions.toList()
-        if (candidates.isEmpty()) return null
-
-        when (difficulty) {
-            1 -> return candidates.random()
-            in 2..6 -> return fallbackHeuristicMove(state, candidates, player, opponent)
-            else -> {
-                // Niveaux 7 à 10 : Recherche Minimax avec profondeur et temps de réflexion progressifs
-                val (timeLimitMs, maxDepthAllowed) = when (difficulty) {
-                    7 -> Pair(800L, 2)
-                    8 -> Pair(1200L, 4)
-                    9 -> Pair(1800L, 5)
-                    else -> Pair(2500L, 8)
-                }
-
-                val startTime = System.currentTimeMillis()
-                transpositionTable.clear()
-
-                var bestMove: Position? = null
-                var targetDepth = 1
-
-                while (targetDepth <= maxDepthAllowed && System.currentTimeMillis() - startTime < timeLimitMs) {
-                    try {
-                        val move = searchBestMoveAtDepth(
-                            state = state,
-                            candidates = candidates,
-                            depth = targetDepth,
-                            aiPlayer = player,
-                            startTime = startTime,
-                            timeLimitMs = timeLimitMs
-                        )
-                        if (move != null) {
-                            bestMove = move
-                        }
-                        targetDepth++
-                    } catch (e: TimeoutException) {
-                        break
-                    }
-                }
-
-                return bestMove ?: fallbackHeuristicMove(state, candidates, player, opponent)
-            }
-        }
-    }
-
-    private fun searchBestMoveAtDepth(
-        state: GameState,
-        candidates: List<Position>,
-        depth: Int,
-        aiPlayer: Player,
-        startTime: Long,
-        timeLimitMs: Long
-    ): Position? {
-        val prioritizedCandidates = prioritizeMoves(state, candidates, aiPlayer)
-        var bestScore = -Double.MAX_VALUE
-        var bestMove: Position? = null
-        var alpha = -Double.MAX_VALUE
-        val beta = Double.MAX_VALUE
-
-        for (move in prioritizedCandidates) {
-            if (System.currentTimeMillis() - startTime > timeLimitMs) {
-                throw TimeoutException()
-            }
-
-            val nextState = applySimulatedMove(state, move, aiPlayer) ?: continue
-            val score = minimaxWithAlphaBeta(
-                state = nextState,
-                depth = depth - 1,
-                isMaximizing = false,
-                aiPlayer = aiPlayer,
-                alpha = alpha,
-                beta = beta,
-                startTime = startTime,
-                timeLimitMs = timeLimitMs
-            )
-
-            if (score > bestScore) {
-                bestScore = score
-                bestMove = move
-            }
-            alpha = maxOf(alpha, score)
-        }
-
-        return bestMove
-    }
-
-    private fun minimaxWithAlphaBeta(
-        state: GameState,
-        depth: Int,
-        isMaximizing: Boolean,
-        aiPlayer: Player,
-        alpha: Double,
-        beta: Double,
-        startTime: Long,
-        timeLimitMs: Long
-    ): Double {
-        if (System.currentTimeMillis() - startTime > timeLimitMs) {
-            throw TimeoutException()
-        }
-
-        if (depth == 0) {
-            return evaluateBoard(state, aiPlayer)
-        }
-
-        val stateKey = getStateKey(state, isMaximizing)
-        if (transpositionTable.containsKey(stateKey)) {
-            return transpositionTable[stateKey]!!
-        }
-
-        val currentMover = if (isMaximizing) aiPlayer else (if (aiPlayer == Player.PLAYER1) Player.PLAYER2 else Player.PLAYER1)
-        val occupied = state.electrons.map { it.position }.toSet()
-        val adjacentPositions = mutableSetOf<Position>()
-        occupied.forEach { p ->
-            listOf(Pair(1,0), Pair(-1,0), Pair(0,1), Pair(0,-1)).forEach { (dx, dy) ->
-                val adj = Position(p.x + dx, p.y + dy)
-                if (adj.x in 0..state.boardSize && adj.y in 0..state.boardSize && !occupied.contains(adj)) {
-                    adjacentPositions.add(adj)
-                }
-            }
-        }
-
-        val candidates = adjacentPositions.toList()
-        if (candidates.isEmpty()) {
-            return evaluateBoard(state, aiPlayer)
-        }
-
-        // Largeur de recherche augmentée au niveau 9+ pour anticiper les pièges profonds
-        val branchLimit = if (difficulty >= 9) 12 else 6
-        val prioritizedCandidates = prioritizeMoves(state, candidates, currentMover).take(branchLimit)
-
-        var varAlpha = alpha
-        var varBeta = beta
-
-        if (isMaximizing) {
-            var maxEval = -Double.MAX_VALUE
-            for (move in prioritizedCandidates) {
-                val nextState = applySimulatedMove(state, move, currentMover) ?: continue
-                val eval = minimaxWithAlphaBeta(nextState, depth - 1, false, aiPlayer, varAlpha, varBeta, startTime, timeLimitMs)
-                maxEval = maxOf(maxEval, eval)
-                varAlpha = maxOf(varAlpha, eval)
-                if (varBeta <= varAlpha) break // Élagage Alpha-Beta
-            }
-            transpositionTable[stateKey] = maxEval
-            return maxEval
-        } else {
-            var minEval = Double.MAX_VALUE
-            for (move in prioritizedCandidates) {
-                val nextState = applySimulatedMove(state, move, currentMover) ?: continue
-                val eval = minimaxWithAlphaBeta(nextState, depth - 1, true, aiPlayer, varAlpha, varBeta, startTime, timeLimitMs)
-                minEval = minOf(minEval, eval)
-                varBeta = minOf(varBeta, eval)
-                if (varBeta <= varAlpha) break // Élagage Alpha-Beta
-            }
-            transpositionTable[stateKey] = minEval
-            return minEval
-        }
-    }
-
-    private fun prioritizeMoves(state: GameState, moves: List<Position>, mover: Player): List<Position> {
-        val opponent = if (mover == Player.PLAYER1) Player.PLAYER2 else Player.PLAYER1
-        val isAggressiveAI = difficulty >= 9
-        
-        return moves.sortedByDescending { move ->
-            val nextState = applySimulatedMove(state, move, mover)
-            if (nextState == null) {
-                -1000000.0 // Suicide
-            } else {
-                val myGain = (nextState.scores[mover] ?: 0) - (state.scores[mover] ?: 0)
-                val oppNextState = applySimulatedMove(state, move, opponent)
-                val oppGain = if (oppNextState != null) (oppNextState.scores[opponent] ?: 0) - (state.scores[opponent] ?: 0) else 0
-                
-                // Pression agressive au contact direct de l'ennemi pour l'encercler
-                val enemyPressure = listOf(Pair(1,0), Pair(-1,0), Pair(0,1), Pair(0,-1)).count { (dx, dy) ->
-                    val adj = Position(move.x + dx, move.y + dy)
-                    state.electrons.any { it.position == adj && it.owner == opponent && !it.isCaptured }
-                }
-
-                val friendlySim = nextState.electrons.filter { it.owner == mover && !it.isCaptured }.map { it.position }.toSet()
-                val hasN = friendlySim.contains(Position(move.x, move.y - 1))
-                val hasS = friendlySim.contains(Position(move.x, move.y + 1))
-                val hasE = friendlySim.contains(Position(move.x + 1, move.y))
-                val hasW = friendlySim.contains(Position(move.x - 1, move.y))
-                var cornerBonus = 0.0
-                if ((hasN || hasS) && (hasE || hasW)) {
-                    cornerBonus = 500.0
-                }
-                
-                val attackMult = if (isAggressiveAI) 2500.0 else 1000.0
-                val defenseMult = if (isAggressiveAI) 600.0 else 1500.0 // Moins frileux, plus offensif !
-
-                myGain * attackMult + oppGain * defenseMult + enemyPressure * 300.0 + cornerBonus
-            }
-        }
-    }
-
-    private fun applySimulatedMove(state: GameState, move: Position, mover: Player): GameState? {
-        val sim = state.electrons.toMutableList()
-        sim.add(Electron("sim", mover, move))
-        val (captures, postCap) = computeCaptures(state.boardSize, sim, move, mover)
-        
-        var s1 = state.scores[Player.PLAYER1] ?: 0
-        var s2 = state.scores[Player.PLAYER2] ?: 0
-        if (captures > 0) {
-            if (mover == Player.PLAYER1) s1 += captures else s2 += captures
-        }
-
-        val dummyScores = mutableMapOf(
-            Player.PLAYER1 to s1,
-            Player.PLAYER2 to s2
-        )
-        val finalSim = reviveElectrons(state.boardSize, postCap, dummyScores)
-        
-        if (captures <= 0 && !hasLiberties(state.boardSize, finalSim, move, mover)) {
-            return null // Mouvement suicidaire
-        }
-
-        val nextPlayer = if (mover == Player.PLAYER1) Player.PLAYER2 else Player.PLAYER1
-        return state.copy(
-            electrons = finalSim,
-            currentPlayer = nextPlayer,
-            scores = dummyScores
-        )
-    }
-
-    private fun evaluateBoard(state: GameState, aiPlayer: Player): Double {
-        val opponent = if (aiPlayer == Player.PLAYER1) Player.PLAYER2 else Player.PLAYER1
-        var score = 0.0
-
-        // 1. Équilibre des forces (Score de capture)
-        val aiScore = state.scores[aiPlayer] ?: 0
-        val oppScore = state.scores[opponent] ?: 0
-        score += (aiScore - oppScore) * weights.captureWeight
-
-        // 2. ANALYSE PROFONDE DE CHAQUE ÉLECTRON ENNEMI (Étranglement & Pression constante)
-        val activeElectrons = state.electrons.filter { !it.isCaptured }
-        val activePositions = activeElectrons.map { it.position }.toSet()
-        val oppElectrons = activeElectrons.filter { it.owner == opponent }
-        val aiElectrons = activeElectrons.filter { it.owner == aiPlayer }
-
-        var oppPressureScore = 0.0
-        for (opp in oppElectrons) {
-            var oppLiberties = 0
-            listOf(Pair(1,0), Pair(-1,0), Pair(0,1), Pair(0,-1)).forEach { (dx, dy) ->
-                val adj = Position(opp.position.x + dx, opp.position.y + dy)
-                if (adj.x in 0..state.boardSize && adj.y in 0..state.boardSize) {
-                    if (!activePositions.contains(adj)) {
-                        oppLiberties++
-                    }
-                }
-            }
-            // Réduire les libertés de l'ennemi = pression maximale et anticipation d'encerclement
-            if (oppLiberties == 1) {
-                oppPressureScore += 3000.0 // Mettre l'ennemi en danger critique (Atari)
-            } else if (oppLiberties == 0) {
-                oppPressureScore += 8000.0 // Capture imminente
-            } else {
-                oppPressureScore += (4 - oppLiberties) * 250.0
-            }
-        }
-        score += oppPressureScore
-
-        // 3. Contrôle du centre
-        val cx = state.boardSize / 2.0
-        val cy = state.boardSize / 2.0
-        for (e in aiElectrons) {
-            val dist = abs(e.position.x - cx.toInt()) + abs(e.position.y - cy.toInt())
-            val positionalValue = maxOf(0.0, state.boardSize.toDouble() - dist)
-            score += positionalValue * weights.centerWeight
-        }
-
-        // 4. Bonus de structure (Angles / Virages) pour former des boucles
-        val aiPositions = aiElectrons.map { it.position }.toSet()
-        var structureBonus = 0.0
-        for (p in aiPositions) {
-            val hasN = aiPositions.contains(Position(p.x, p.y - 1))
-            val hasS = aiPositions.contains(Position(p.x, p.y + 1))
-            val hasE = aiPositions.contains(Position(p.x + 1, p.y))
-            val hasW = aiPositions.contains(Position(p.x - 1, p.y))
-            if ((hasN || hasS) && (hasE || hasW)) {
-                structureBonus += 200.0
-            }
-        }
-        score += structureBonus
-
-        return score
-    }
-
-    private fun getStateKey(state: GameState, isMaximizing: Boolean): String {
-        val activeElectrons = state.electrons.filter { !it.isCaptured }
-            .sortedWith(compareBy({ it.position.x }, { it.position.y }))
-            .joinToString(",") { "${it.position.x}:${it.position.y}:${it.owner}" }
-        val scores = "${state.scores[Player.PLAYER1]}:${state.scores[Player.PLAYER2]}"
-        return "$activeElectrons|$scores|$isMaximizing"
-    }
-
-    private fun fallbackHeuristicMove(
-        state: GameState,
-        candidates: List<Position>,
-        player: Player,
-        opponent: Player
-    ): Position {
-        fun evaluateMove(move: Position, mover: Player): Long {
-            val initialSim = state.electrons.toMutableList()
-            initialSim.add(Electron("sim", mover, move))
-            
-            val (captures, postCaptureElectrons) = computeCaptures(state.boardSize, initialSim, move, mover)
-            val netCaptures = captures
-            
-            if (netCaptures <= 0 && !hasLiberties(state.boardSize, postCaptureElectrons, move, mover)) {
-                return -1000000000L // Suicide
-            }
-            
-            var score = 0L
-            score += netCaptures * 1000000L
-
-            if (difficulty >= 4) {
-                var immediateLiberties = 0
-                val directions = listOf(Pair(1, 0), Pair(-1, 0), Pair(0, 1), Pair(0, -1))
-                for ((dx, dy) in directions) {
-                    val adj = Position(move.x + dx, move.y + dy)
-                    if (adj.x in 0..state.boardSize && adj.y in 0..state.boardSize) {
-                        if (postCaptureElectrons.none { it.position == adj && !it.isCaptured }) {
-                            immediateLiberties++
-                        }
-                    }
-                }
-                score += immediateLiberties * 5000L
-            }
-
-            if (difficulty >= 5) {
-                val cx = state.boardSize / 2
-                val cy = state.boardSize / 2
-                val distToCenter = abs(move.x - cx) + abs(move.y - cy)
-                score -= distToCenter * 100L
-            }
-
-            return score
-        }
-
-        val scoredMoves = candidates.map { pos ->
-            val myScore = evaluateMove(pos, player)
-            if (myScore < -500000000L) {
-                return@map Pair(pos, myScore)
-            }
-
-            val oppScoreIfPlayedHere = evaluateMove(pos, opponent)
-            var totalScore = myScore
-            
-            if (oppScoreIfPlayedHere > 0) {
-                val blockWeight = if (difficulty >= 5) 1.2 else 0.8
-                totalScore += (oppScoreIfPlayedHere * blockWeight).toLong()
-            }
-
-            if (difficulty < 6) {
-                totalScore += (0..100).random()
-            }
-
-            Pair(pos, totalScore)
-        }
-
-        val validMoves = scoredMoves.filter { it.second > -500000000L }
-        if (validMoves.isEmpty()) return candidates.random()
-
-        val sorted = validMoves.sortedByDescending { it.second }
-
-        return when (difficulty) {
-            2 -> {
-                val topChunk = sorted.take(maxOf(1, (sorted.size * 0.70).toInt()))
-                topChunk.random().first
-            }
-            3 -> {
-                val topChunk = sorted.take(maxOf(1, (sorted.size * 0.40).toInt()))
-                topChunk.random().first
-            }
-            4 -> {
-                sorted.take(3).random().first
-            }
-            5 -> {
-                if ((0..100).random() < 15 && sorted.size > 1) {
-                    sorted[1].first
-                } else {
-                    sorted.first().first
-                }
-            }
-            else -> {
-                sorted.first().first
-            }
-        }
-    }
-}
